@@ -23,18 +23,20 @@ Usage:
 from __future__ import annotations
 
 import sys
+import tempfile
+import time
 from pathlib import Path
 
-import fsspec
 import pandas as pd
 import pyarrow.dataset as ds
+import pyarrow.parquet as pq
+import requests
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 ALERTS_PATH = DATA_DIR / "alerts.parquet"
 
 ALERTS_URL = "https://performancedata.mbta.com/lamp/tableau/alerts/LAMP_RT_ALERTS.parquet"
-HTTP_FS = fsspec.filesystem("https")
 
 LINES = ["Red", "Orange", "Blue", "Green-B", "Green-C", "Green-D", "Green-E", "Mattapan"]
 START_DATE = "2023-01-01"  # matches the rest of this project's data scope
@@ -53,12 +55,44 @@ SOURCE_COLUMNS = [
 ]
 
 
+def download_snapshot(dest: Path, attempts: int = 4) -> None:
+    """Download the whole source file in one streaming GET, retrying on failure.
+
+    The source object is overwritten every few minutes. Reading it lazily over many
+    HTTP range requests (as pyarrow's dataset reader does) can stitch together bytes
+    from two different versions and fail with "Parquet magic bytes not found in
+    footer". A single GET is served from one consistent version.
+    """
+    last_err: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with requests.get(ALERTS_URL, stream=True, timeout=(15, 120)) as resp:
+                resp.raise_for_status()
+                expected = int(resp.headers.get("Content-Length", 0))
+                with open(dest, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=1 << 20):
+                        f.write(chunk)
+            size = dest.stat().st_size
+            if expected and size != expected:
+                raise IOError(f"truncated download: {size} of {expected} bytes")
+            pq.ParquetFile(dest)  # raises if the footer/magic bytes are bad
+            return
+        except Exception as e:  # noqa: BLE001 - retry on any download/validation failure
+            last_err = e
+            print(f"Download attempt {attempt}/{attempts} failed: {e}", file=sys.stderr)
+            time.sleep(5 * attempt)
+    raise RuntimeError(f"Could not download a valid alerts snapshot: {last_err}")
+
+
 def fetch_and_dedupe() -> pd.DataFrame:
-    dataset = ds.dataset(ALERTS_URL, filesystem=HTTP_FS, format="parquet")
-    filt = ds.field("informed_entity.route_id").isin(LINES) & (
-        ds.field("active_period.start_datetime") >= pd.Timestamp(START_DATE)
-    )
-    df = dataset.to_table(filter=filt, columns=SOURCE_COLUMNS).to_pandas()
+    with tempfile.TemporaryDirectory() as tmp:
+        local = Path(tmp) / "alerts_snapshot.parquet"
+        download_snapshot(local)
+        dataset = ds.dataset(local, format="parquet")
+        filt = ds.field("informed_entity.route_id").isin(LINES) & (
+            ds.field("active_period.start_datetime") >= pd.Timestamp(START_DATE)
+        )
+        df = dataset.to_table(filter=filt, columns=SOURCE_COLUMNS).to_pandas()
     if df.empty:
         return df
 

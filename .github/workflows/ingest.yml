@@ -31,7 +31,11 @@ jobs:
       - name: Run ingestion (reconciliation mode — picks up whatever's new/stale)
         run: python backend/lamp_ingest.py --start-date 2023-01-01
 
+      # Non-fatal: an alerts failure must not discard the LAMP data ingested above
+      # (the commit step below would be skipped and the work lost). The previous
+      # alerts.parquet simply stays in place until the next successful run.
       - name: Refresh service alerts
+        continue-on-error: true
         run: python backend/alerts_ingest.py
 
       - name: Commit and push any new data
